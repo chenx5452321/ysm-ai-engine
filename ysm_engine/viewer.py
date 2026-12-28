@@ -18,6 +18,7 @@ import threading
 import webbrowser
 from pathlib import Path
 from typing import Optional
+from urllib.parse import unquote
 
 STATIC_DIR = Path(__file__).resolve().parent / "viewer_static"
 
@@ -52,20 +53,43 @@ def _collect_pack_files(model_dir: Path) -> list[str]:
     return files
 
 
+def _resolve_within(root: Path, rel: str) -> Optional[Path]:
+    """Resolve ``rel`` under ``root`` and return ``None`` if it escapes ``root``."""
+    if "\x00" in rel or "\\" in rel:
+        return None
+    root_resolved = root.resolve()
+    candidate = (root_resolved / rel).resolve()
+    if candidate == root_resolved or root_resolved in candidate.parents:
+        return candidate
+    return None
+
+
 class _ViewerHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, model_dir: Optional[Path] = None, **kwargs):
-        self.model_dir = model_dir
+        self.model_dir = model_dir.resolve() if model_dir is not None else None
         super().__init__(*args, directory=str(STATIC_DIR), **kwargs)
 
-    def translate_path(self, path: str) -> str:
-        clean = path.split("?", 1)[0].split("#", 1)[0]
+    def _safe_target(self, path: str) -> Optional[Path]:
+        clean = unquote(path.split("?", 1)[0].split("#", 1)[0])
+        if "\x00" in clean or "\\" in clean:
+            return None
         if clean.startswith("/demo/model/") and self.model_dir is not None:
             rel = clean[len("/demo/model/"):].lstrip("/")
-            candidate = (self.model_dir / rel).resolve()
-            if self.model_dir == candidate or self.model_dir in candidate.parents:
-                return str(candidate)
+            return _resolve_within(self.model_dir, rel)
         rel = clean.lstrip("/") or "index.html"
-        return str((STATIC_DIR / rel).resolve())
+        return _resolve_within(STATIC_DIR, rel)
+
+    def translate_path(self, path: str) -> str:
+        target = self._safe_target(path)
+        if target is None:
+            return str(STATIC_DIR / "__forbidden__")
+        return str(target)
+
+    def send_head(self):
+        if self._safe_target(self.path) is None:
+            self.send_error(403, "Forbidden")
+            return None
+        return super().send_head()
 
     def do_GET(self):
         clean = self.path.split("?", 1)[0].split("#", 1)[0]

@@ -13,11 +13,14 @@ Features:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import math
+import operator
+import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -45,36 +48,140 @@ def bedrock_rot_matrix(rot_deg: Sequence[float]) -> np.ndarray:
     return _rot_z(az) @ _rot_y(ay) @ _rot_x(ax)
 
 
+_MAX_MOLANG_LEN = 2048
+_MAX_MOLANG_DEPTH = 32
+_MAX_POW_BASE = 1e6
+_MAX_POW_EXP = 100.0
+
+_MOLANG_REPLACEMENTS: Tuple[Tuple[re.Pattern, str], ...] = (
+    (re.compile(r"\b(?:query|q)\.anim_time\b", re.IGNORECASE), "_anim_time"),
+    (re.compile(r"\b(?:query|q)\.life_time\b", re.IGNORECASE), "_anim_time"),
+    (re.compile(r"\b(?:query|q)\.modified_distance_moved\b", re.IGNORECASE), "(_anim_time * 4.5)"),
+    (re.compile(r"\b(?:query|q)\.modified_move_speed\b", re.IGNORECASE), "1.0"),
+    (re.compile(r"\bmath\.sin\b", re.IGNORECASE), "_dsin"),
+    (re.compile(r"\bmath\.cos\b", re.IGNORECASE), "_dcos"),
+    (re.compile(r"\bmath\.tan\b", re.IGNORECASE), "_dtan"),
+    (re.compile(r"\bmath\.abs\b", re.IGNORECASE), "abs"),
+    (re.compile(r"\bmath\.clamp\b", re.IGNORECASE), "_clamp"),
+    (re.compile(r"\bmath\.max\b", re.IGNORECASE), "max"),
+    (re.compile(r"\bmath\.min\b", re.IGNORECASE), "min"),
+    (re.compile(r"\bmath\.floor\b", re.IGNORECASE), "_floor"),
+    (re.compile(r"\bmath\.ceil\b", re.IGNORECASE), "_ceil"),
+    (re.compile(r"\bmath\.round\b", re.IGNORECASE), "round"),
+    (re.compile(r"\bmath\.sqrt\b", re.IGNORECASE), "_sqrt"),
+    (re.compile(r"\bmath\.pow\b", re.IGNORECASE), "_pow"),
+    (re.compile(r"\bmath\.mod\b", re.IGNORECASE), "_mod"),
+    (re.compile(r"\bmath\.lerp\b", re.IGNORECASE), "_lerp"),
+    (re.compile(r"\bmath\.pi\b", re.IGNORECASE), "_pi"),
+)
+
+
+def _safe_pow(base: float, exp: float) -> float:
+    if abs(base) > _MAX_POW_BASE or abs(exp) > _MAX_POW_EXP:
+        raise ValueError("exponentiation operands out of bounds")
+    return float(base ** exp)
+
+
+def _safe_div(a: float, b: float) -> float:
+    if b == 0.0:
+        raise ValueError("division by zero")
+    return a / b
+
+
+def _safe_mod(a: float, b: float) -> float:
+    if b == 0.0:
+        return 0.0
+    return a % b
+
+
+_MOLANG_BINOPS: Dict[type, Callable[[float, float], float]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: _safe_div,
+    ast.Mod: _safe_mod,
+    ast.Pow: _safe_pow,
+}
+
+_MOLANG_UNARYOPS: Dict[type, Callable[[float], float]] = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+_MOLANG_FUNCS: Dict[str, Callable[..., float]] = {
+    "_dsin": lambda d: math.sin(math.radians(d)),
+    "_dcos": lambda d: math.cos(math.radians(d)),
+    "_dtan": lambda d: math.tan(math.radians(d)),
+    "_clamp": lambda x, lo, hi: max(lo, min(hi, x)),
+    "abs": abs,
+    "max": max,
+    "min": min,
+    "_floor": lambda x: float(math.floor(x)),
+    "_ceil": lambda x: float(math.ceil(x)),
+    "round": lambda x: float(round(x)),
+    "_sqrt": lambda x: math.sqrt(max(0.0, x)),
+    "_pow": _safe_pow,
+    "_mod": _safe_mod,
+    "_lerp": lambda a, b, t: a + (b - a) * t,
+}
+
+
+def _eval_molang_ast(node: ast.AST, variables: Dict[str, float], depth: int = 0) -> float:
+    if depth > _MAX_MOLANG_DEPTH:
+        raise ValueError("expression nesting too deep")
+    if isinstance(node, ast.Expression):
+        return _eval_molang_ast(node.body, variables, depth + 1)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+            raise ValueError("non-numeric constant")
+        return float(node.value)
+    if isinstance(node, ast.Name):
+        if node.id in variables:
+            return float(variables[node.id])
+        raise ValueError(f"disallowed identifier: {node.id}")
+    if isinstance(node, ast.UnaryOp):
+        op_fn = _MOLANG_UNARYOPS.get(type(node.op))
+        if op_fn is None:
+            raise ValueError("disallowed unary operator")
+        return float(op_fn(_eval_molang_ast(node.operand, variables, depth + 1)))
+    if isinstance(node, ast.BinOp):
+        op_fn = _MOLANG_BINOPS.get(type(node.op))
+        if op_fn is None:
+            raise ValueError("disallowed binary operator")
+        left = _eval_molang_ast(node.left, variables, depth + 1)
+        right = _eval_molang_ast(node.right, variables, depth + 1)
+        return float(op_fn(left, right))
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name) or node.keywords:
+            raise ValueError("disallowed function call")
+        fn = _MOLANG_FUNCS.get(node.func.id)
+        if fn is None:
+            raise ValueError(f"unknown function: {node.func.id}")
+        args = [_eval_molang_ast(arg, variables, depth + 1) for arg in node.args]
+        return float(fn(*args))
+    raise ValueError(f"disallowed AST node: {type(node).__name__}")
+
+
 def _eval_molang(val, anim_time: float) -> float:
+    if isinstance(val, bool):
+        return 0.0
     if isinstance(val, (int, float)):
-        return float(val)
+        return float(val) if math.isfinite(val) else 0.0
     if not isinstance(val, str):
         return 0.0
     expr = val.strip()
-    expr = expr.replace("query.anim_time", str(anim_time))
-    expr = expr.replace("q.anim_time", str(anim_time))
-    expr = expr.replace("query.life_time", str(anim_time))
-    expr = expr.replace("q.life_time", str(anim_time))
-    expr = expr.replace("query.modified_distance_moved", str(anim_time * 4.5))
-    expr = expr.replace("query.modified_move_speed", "1.0")
-    expr = expr.replace("math.sin", "_dsin")
-    expr = expr.replace("math.cos", "_dcos")
-    expr = expr.replace("math.abs", "abs")
-    expr = expr.replace("math.clamp", "_clamp")
-    expr = expr.replace("math.max", "max")
-    expr = expr.replace("math.min", "min")
-    expr = expr.replace("math.pi", str(math.pi))
-    env = {
-        "__builtins__": {},
-        "_dsin": lambda d: math.sin(math.radians(d)),
-        "_dcos": lambda d: math.cos(math.radians(d)),
-        "_clamp": lambda x, lo, hi: max(lo, min(hi, x)),
-        "abs": abs,
-        "max": max,
-        "min": min,
+    if not expr or len(expr) > _MAX_MOLANG_LEN:
+        return 0.0
+    for pattern, repl in _MOLANG_REPLACEMENTS:
+        expr = pattern.sub(repl, expr)
+    variables = {
+        "_anim_time": float(anim_time),
+        "_pi": math.pi,
     }
     try:
-        return float(eval(expr, env, {}))
+        tree = ast.parse(expr, mode="eval")
+        result = _eval_molang_ast(tree, variables)
+        return result if math.isfinite(result) else 0.0
     except Exception:
         return 0.0
 

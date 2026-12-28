@@ -4,75 +4,292 @@
  */
 
 const DEG2RAD = Math.PI / 180;
+const MAX_EXPR_LEN = 2048;
+const MAX_PARSE_DEPTH = 32;
 const exprCache = new Map();
 
-const MOLANG_ENV = {
-  _sin: (d) => Math.sin(d * DEG2RAD),
-  _cos: (d) => Math.cos(d * DEG2RAD),
-  _tan: (d) => Math.tan(d * DEG2RAD),
-  _asin: (v) => Math.asin(Math.max(-1, Math.min(1, v))) / DEG2RAD,
-  _acos: (v) => Math.acos(Math.max(-1, Math.min(1, v))) / DEG2RAD,
-  _atan: (v) => Math.atan(v) / DEG2RAD,
-  _atan2: (y, x) => Math.atan2(y, x) / DEG2RAD,
-  _abs: Math.abs,
-  _clamp: (x, lo, hi) => Math.max(lo, Math.min(hi, x)),
-  _min: Math.min,
-  _max: Math.max,
-  _floor: Math.floor,
-  _ceil: Math.ceil,
-  _round: Math.round,
-  _sqrt: (v) => Math.sqrt(Math.max(0, v)),
-  _pow: Math.pow,
-  _mod: (a, b) => (b === 0 ? 0 : a % b),
-  _lerp: (a, b, t) => a + (b - a) * t,
-  _pi: Math.PI,
-};
+const MOLANG_FUNCS = Object.freeze({
+  __proto__: null,
+  "math.sin": (d) => Math.sin(d * DEG2RAD),
+  "math.cos": (d) => Math.cos(d * DEG2RAD),
+  "math.tan": (d) => Math.tan(d * DEG2RAD),
+  "math.asin": (v) => Math.asin(Math.max(-1, Math.min(1, v))) / DEG2RAD,
+  "math.acos": (v) => Math.acos(Math.max(-1, Math.min(1, v))) / DEG2RAD,
+  "math.atan": (v) => Math.atan(v) / DEG2RAD,
+  "math.atan2": (y, x) => Math.atan2(y, x) / DEG2RAD,
+  "math.abs": Math.abs,
+  "math.clamp": (x, lo, hi) => Math.max(lo, Math.min(hi, x)),
+  "math.min": Math.min,
+  "math.max": Math.max,
+  "math.floor": Math.floor,
+  "math.ceil": Math.ceil,
+  "math.round": Math.round,
+  "math.sqrt": (v) => Math.sqrt(Math.max(0, v)),
+  "math.pow": Math.pow,
+  "math.mod": (a, b) => (b === 0 ? 0 : a % b),
+  "math.lerp": (a, b, t) => a + (b - a) * t,
+});
+
+function tokenizeMolang(src) {
+  const tokens = [];
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const ch = src[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    // Number literal (including leading dot and optional exponent)
+    if ((ch >= "0" && ch <= "9") || (ch === "." && i + 1 < n && src[i + 1] >= "0" && src[i + 1] <= "9")) {
+      const start = i;
+      while (i < n && src[i] >= "0" && src[i] <= "9") i++;
+      if (i < n && src[i] === ".") {
+        i++;
+        while (i < n && src[i] >= "0" && src[i] <= "9") i++;
+      }
+      if (i < n && (src[i] === "e" || src[i] === "E")) {
+        i++;
+        if (i < n && (src[i] === "+" || src[i] === "-")) i++;
+        const expStart = i;
+        while (i < n && src[i] >= "0" && src[i] <= "9") i++;
+        if (i === expStart) return null;
+      }
+      const val = Number(src.slice(start, i));
+      if (!Number.isFinite(val)) return null;
+      tokens.push({ type: "num", value: val });
+      continue;
+    }
+    // Identifier / dotted Molang path (e.g. q.anim_time, math.sin)
+    if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_") {
+      const start = i;
+      while (i < n && /[a-zA-Z0-9_.]/.test(src[i])) i++;
+      tokens.push({ type: "id", value: src.slice(start, i).toLowerCase() });
+      continue;
+    }
+    // Two-character operators
+    const two = src.slice(i, i + 2);
+    if (two === "<=" || two === ">=" || two === "==" || two === "!=" || two === "&&" || two === "||") {
+      tokens.push({ type: "op", value: two });
+      i += 2;
+      continue;
+    }
+    // Single-character operators and punctuation
+    if ("+-*/%()?,:<>!".includes(ch)) {
+      tokens.push({ type: "op", value: ch });
+      i++;
+      continue;
+    }
+    return null;
+  }
+  return tokens;
+}
+
+function resolveIdentifier(name, ctx) {
+  switch (name) {
+    case "query.anim_time":
+    case "q.anim_time":
+    case "query.life_time":
+    case "q.life_time":
+      return ctx.t;
+    case "query.modified_distance_moved":
+    case "q.modified_distance_moved":
+      return ctx.t * 4.5;
+    case "query.modified_move_speed":
+    case "q.modified_move_speed":
+      return 1.0;
+    case "query.ground_speed":
+    case "q.ground_speed":
+      return 4.3;
+    case "query.head_x_rotation":
+    case "q.head_x_rotation":
+      return ctx.headPitch;
+    case "query.head_y_rotation":
+    case "q.head_y_rotation":
+      return ctx.headYaw;
+    case "query.is_on_ground":
+    case "q.is_on_ground":
+      return 1;
+    case "query.is_in_water":
+    case "q.is_in_water":
+    case "query.is_sneaking":
+    case "q.is_sneaking":
+      return 0;
+    case "math.pi":
+      return Math.PI;
+    case "true":
+      return 1;
+    case "false":
+      return 0;
+    default:
+      if (/^(?:query|q|variable|v)\.[a-z0-9_]+$/.test(name)) {
+        return 0;
+      }
+      throw new Error(`Unsupported Molang identifier: ${name}`);
+  }
+}
+
+function parseMolang(tokens) {
+  let pos = 0;
+
+  const peek = () => tokens[pos];
+  const consume = () => tokens[pos++];
+  const matchOp = (op) => {
+    if (pos < tokens.length && tokens[pos].type === "op" && tokens[pos].value === op) {
+      pos++;
+      return true;
+    }
+    return false;
+  };
+
+  function parseTernary(depth) {
+    if (depth > MAX_PARSE_DEPTH) throw new Error("Expression too deep");
+    const cond = parseOr(depth + 1);
+    if (matchOp("?")) {
+      const consequent = parseTernary(depth + 1);
+      if (!matchOp(":")) throw new Error("Expected ':' in ternary");
+      const alternate = parseTernary(depth + 1);
+      return (ctx) => (cond(ctx) ? consequent(ctx) : alternate(ctx));
+    }
+    return cond;
+  }
+
+  function parseOr(depth) {
+    let left = parseAnd(depth + 1);
+    while (matchOp("||")) {
+      const right = parseAnd(depth + 1);
+      const prev = left;
+      left = (ctx) => ((prev(ctx) || right(ctx)) ? 1 : 0);
+    }
+    return left;
+  }
+
+  function parseAnd(depth) {
+    let left = parseEquality(depth + 1);
+    while (matchOp("&&")) {
+      const right = parseEquality(depth + 1);
+      const prev = left;
+      left = (ctx) => ((prev(ctx) && right(ctx)) ? 1 : 0);
+    }
+    return left;
+  }
+
+  function parseEquality(depth) {
+    let left = parseComparison(depth + 1);
+    while (pos < tokens.length && tokens[pos].type === "op" && (tokens[pos].value === "==" || tokens[pos].value === "!=")) {
+      const op = consume().value;
+      const right = parseComparison(depth + 1);
+      const prev = left;
+      left = op === "==" ? (ctx) => (prev(ctx) === right(ctx) ? 1 : 0) : (ctx) => (prev(ctx) !== right(ctx) ? 1 : 0);
+    }
+    return left;
+  }
+
+  function parseComparison(depth) {
+    let left = parseAdditive(depth + 1);
+    while (pos < tokens.length && tokens[pos].type === "op" && ["<", "<=", ">", ">="].includes(tokens[pos].value)) {
+      const op = consume().value;
+      const right = parseAdditive(depth + 1);
+      const prev = left;
+      if (op === "<") left = (ctx) => (prev(ctx) < right(ctx) ? 1 : 0);
+      else if (op === "<=") left = (ctx) => (prev(ctx) <= right(ctx) ? 1 : 0);
+      else if (op === ">") left = (ctx) => (prev(ctx) > right(ctx) ? 1 : 0);
+      else left = (ctx) => (prev(ctx) >= right(ctx) ? 1 : 0);
+    }
+    return left;
+  }
+
+  function parseAdditive(depth) {
+    let left = parseMultiplicative(depth + 1);
+    while (pos < tokens.length && tokens[pos].type === "op" && (tokens[pos].value === "+" || tokens[pos].value === "-")) {
+      const op = consume().value;
+      const right = parseMultiplicative(depth + 1);
+      const prev = left;
+      left = op === "+" ? (ctx) => prev(ctx) + right(ctx) : (ctx) => prev(ctx) - right(ctx);
+    }
+    return left;
+  }
+
+  function parseMultiplicative(depth) {
+    let left = parseUnary(depth + 1);
+    while (pos < tokens.length && tokens[pos].type === "op" && (tokens[pos].value === "*" || tokens[pos].value === "/" || tokens[pos].value === "%")) {
+      const op = consume().value;
+      const right = parseUnary(depth + 1);
+      const prev = left;
+      if (op === "*") left = (ctx) => prev(ctx) * right(ctx);
+      else if (op === "/") left = (ctx) => { const d = right(ctx); return d === 0 ? 0 : prev(ctx) / d; };
+      else left = (ctx) => { const d = right(ctx); return d === 0 ? 0 : prev(ctx) % d; };
+    }
+    return left;
+  }
+
+  function parseUnary(depth) {
+    if (depth > MAX_PARSE_DEPTH) throw new Error("Expression too deep");
+    if (matchOp("+")) {
+      const inner = parseUnary(depth + 1);
+      return (ctx) => +inner(ctx);
+    }
+    if (matchOp("-")) {
+      const inner = parseUnary(depth + 1);
+      return (ctx) => -inner(ctx);
+    }
+    if (matchOp("!")) {
+      const inner = parseUnary(depth + 1);
+      return (ctx) => (inner(ctx) ? 0 : 1);
+    }
+    return parsePrimary(depth + 1);
+  }
+
+  function parsePrimary(depth) {
+    if (depth > MAX_PARSE_DEPTH) throw new Error("Expression too deep");
+    const tok = peek();
+    if (!tok) throw new Error("Unexpected end of expression");
+
+    if (tok.type === "num") {
+      consume();
+      const val = tok.value;
+      return () => val;
+    }
+
+    if (tok.type === "id") {
+      consume();
+      const name = tok.value;
+      if (matchOp("(")) {
+        const fn = Object.prototype.hasOwnProperty.call(MOLANG_FUNCS, name) ? MOLANG_FUNCS[name] : null;
+        if (!fn) throw new Error(`Unsupported Molang function: ${name}`);
+        const argFns = [];
+        if (!matchOp(")")) {
+          do {
+            argFns.push(parseTernary(depth + 1));
+          } while (matchOp(","));
+          if (!matchOp(")")) throw new Error("Expected ')' after arguments");
+        }
+        return (ctx) => fn(...argFns.map((f) => f(ctx)));
+      }
+      // Validate identifier eagerly at compile time
+      resolveIdentifier(name, { t: 0, headYaw: 0, headPitch: 0 });
+      return (ctx) => resolveIdentifier(name, ctx);
+    }
+
+    if (matchOp("(")) {
+      const inner = parseTernary(depth + 1);
+      if (!matchOp(")")) throw new Error("Expected ')'");
+      return inner;
+    }
+
+    throw new Error(`Unexpected token: ${tok.value}`);
+  }
+
+  const evaluator = parseTernary(0);
+  if (pos !== tokens.length) throw new Error("Trailing tokens in expression");
+  return evaluator;
+}
 
 function compileMolang(rawExpr) {
   if (exprCache.has(rawExpr)) return exprCache.get(rawExpr);
 
-  let js = String(rawExpr).trim();
-  if (!js) {
-    const zero = () => 0;
-    exprCache.set(rawExpr, zero);
-    return zero;
-  }
-  // Normalize Molang identifiers to JS helpers
-  js = js
-    .replace(/\b(?:query|q)\.anim_time\b/gi, "t")
-    .replace(/\b(?:query|q)\.life_time\b/gi, "t")
-    .replace(/\b(?:query|q)\.modified_distance_moved\b/gi, "(t * 4.5)")
-    .replace(/\b(?:query|q)\.modified_move_speed\b/gi, "1.0")
-    .replace(/\b(?:query|q)\.ground_speed\b/gi, "4.3")
-    .replace(/\b(?:query|q)\.head_x_rotation\b/gi, "headPitch")
-    .replace(/\b(?:query|q)\.head_y_rotation\b/gi, "headYaw")
-    .replace(/\b(?:query|q)\.is_on_ground\b/gi, "1")
-    .replace(/\b(?:query|q)\.is_in_water\b/gi, "0")
-    .replace(/\b(?:query|q)\.is_sneaking\b/gi, "0")
-    .replace(/\b(?:query|q)\.[a-z0-9_]+\b/gi, "0")
-    .replace(/\b(?:variable|v)\.[a-z0-9_]+\b/gi, "0")
-    .replace(/\bmath\.sin\b/gi, "E._sin")
-    .replace(/\bmath\.cos\b/gi, "E._cos")
-    .replace(/\bmath\.tan\b/gi, "E._tan")
-    .replace(/\bmath\.asin\b/gi, "E._asin")
-    .replace(/\bmath\.acos\b/gi, "E._acos")
-    .replace(/\bmath\.atan2\b/gi, "E._atan2")
-    .replace(/\bmath\.atan\b/gi, "E._atan")
-    .replace(/\bmath\.abs\b/gi, "E._abs")
-    .replace(/\bmath\.clamp\b/gi, "E._clamp")
-    .replace(/\bmath\.min\b/gi, "E._min")
-    .replace(/\bmath\.max\b/gi, "E._max")
-    .replace(/\bmath\.floor\b/gi, "E._floor")
-    .replace(/\bmath\.ceil\b/gi, "E._ceil")
-    .replace(/\bmath\.round\b/gi, "E._round")
-    .replace(/\bmath\.sqrt\b/gi, "E._sqrt")
-    .replace(/\bmath\.pow\b/gi, "E._pow")
-    .replace(/\bmath\.mod\b/gi, "E._mod")
-    .replace(/\bmath\.lerp\b/gi, "E._lerp")
-    .replace(/\bmath\.pi\b/gi, "E._pi");
-
-  // Basic safety filter: allow only math/expression characters
-  if (/[^0-9a-zA-Z_.\s+\-*/%(),?:!<>=&|]/.test(js)) {
+  const src = String(rawExpr).trim();
+  if (!src || src.length > MAX_EXPR_LEN) {
     const zero = () => 0;
     exprCache.set(rawExpr, zero);
     return zero;
@@ -80,8 +297,13 @@ function compileMolang(rawExpr) {
 
   let fn;
   try {
-    // eslint-disable-next-line no-new-func
-    fn = new Function("t", "E", "headYaw", "headPitch", `"use strict"; return Number(${js}) || 0;`);
+    const tokens = tokenizeMolang(src);
+    if (!tokens || tokens.length === 0) {
+      fn = () => 0;
+    } else {
+      const evaluator = parseMolang(tokens);
+      fn = (t, headYaw, headPitch) => Number(evaluator({ t, headYaw, headPitch })) || 0;
+    }
   } catch {
     fn = () => 0;
   }
@@ -95,7 +317,7 @@ export function evalMolang(val, t, headYaw = 0, headPitch = 0) {
     const n = Number(val);
     if (!Number.isNaN(n) && val.trim() !== "") return n;
     try {
-      const r = compileMolang(val)(t, MOLANG_ENV, headYaw, headPitch);
+      const r = compileMolang(val)(t, headYaw, headPitch);
       return Number.isFinite(r) ? r : 0;
     } catch {
       return 0;
